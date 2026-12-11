@@ -102,6 +102,7 @@ async fn start_host_with_volumes(
         &native_plugins,
         Some(host_ref),
         None,
+        None,
     )
     .await
     .context("volume-plugin should load")?;
