@@ -459,6 +459,7 @@ fn events_service_workload(workload_id: &str, tag: &str) -> WorkloadStartRequest
                     ..LocalResources::default()
                 },
                 max_restarts: 0,
+                ports: Vec::new(),
             }),
             components: vec![],
             host_interfaces: vec![acme_events_handler_interface()],
