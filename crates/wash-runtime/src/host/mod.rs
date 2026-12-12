@@ -1448,6 +1448,7 @@ impl HostApi for Host {
                 .to_string(),
         );
         Ok(HostHeartbeat {
+            reserved_ports: self.port_table.tcp_ports_held_outside_workloads(),
             id: self.id.clone(),
             hostname: self.hostname.clone(),
             friendly_name: self.friendly_name.clone(),
