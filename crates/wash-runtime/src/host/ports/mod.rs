@@ -158,8 +158,14 @@ impl PortTable {
             .reserved
             .lock()
             .map_err(|e| anyhow::anyhow!("port table lock poisoned: {e}"))?;
-        if let Some(holder) = reserved.get(&key) {
-            bail!("{protocol} port {addr} is already published by {holder}");
+        // An exact duplicate is refused whoever asks. An overlap is refused
+        // only across owners: one owner covering a port on several of the
+        // machine's addresses, as HTTP ingress does, holds them together.
+        if let Some(((_, held), holder)) = reserved.iter().find(|((proto, held), holder)| {
+            *proto == protocol
+                && (*held == addr || (**holder != owner && addresses_overlap(*held, addr)))
+        }) {
+            bail!("{protocol} port {addr} overlaps {held}, already published by {holder}");
         }
         reserved.insert(key, owner);
         Ok(PortReservation {
@@ -197,6 +203,19 @@ impl PortTable {
             reserved.remove(key);
         }
     }
+}
+
+/// Whether listeners on `a` and `b` would contend for the same traffic. An
+/// unspecified address (`0.0.0.0`, `::`) listens on every interface of its
+/// family, so it overlaps any address of that family on the same port, in
+/// either order. Without this a specific-address listener could take traffic
+/// meant for a wildcard one, or squat a port a wildcard owner has let go
+/// while it restarts.
+fn addresses_overlap(a: SocketAddr, b: SocketAddr) -> bool {
+    if a.port() != b.port() || a.is_ipv4() != b.is_ipv4() {
+        return false;
+    }
+    a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified()
 }
 
 /// A live claim on a real port. Releases on drop.
@@ -258,7 +277,10 @@ impl PublishConfig {
         if let Some((lo, hi)) = self.port_range
             && !(lo..=hi).contains(&port)
         {
-            bail!("published port {port} is outside the host's --publish-port-range {lo}-{hi}");
+            bail!(
+                "published port {port} is outside the host's publish port range {lo}-{hi} \
+                 (wash --publish-port-range, chart networking.publishPortRange)"
+            );
         }
         Ok(())
     }
@@ -358,6 +380,77 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("host plugin 'gateway'"), "got: {err}");
+    }
+
+    /// A wildcard reservation and a specific-address one on the same port
+    /// contend for the same traffic, so whichever comes second is refused.
+    #[test]
+    fn a_wildcard_and_a_specific_address_collide_in_either_order() {
+        for (first, second) in [
+            ("0.0.0.0:31000", "127.0.0.1:31000"),
+            ("127.0.0.1:31000", "0.0.0.0:31000"),
+            ("[::]:31000", "[::1]:31000"),
+            ("[::1]:31000", "[::]:31000"),
+        ] {
+            let table = PortTable::new();
+            let _held = table
+                .reserve(
+                    Protocol::Tcp,
+                    addr(first),
+                    PortOwner::Plugin("gateway".into()),
+                )
+                .unwrap();
+            let err = table
+                .reserve(
+                    Protocol::Tcp,
+                    addr(second),
+                    PortOwner::Workload("w-1".into()),
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("host plugin 'gateway'"),
+                "{first} then {second}: {err}"
+            );
+        }
+    }
+
+    /// One owner may hold a port on several overlapping addresses, as HTTP
+    /// ingress does, but not the same address twice.
+    #[test]
+    fn one_owner_may_overlap_itself_but_not_repeat_an_address() {
+        let table = PortTable::new();
+        let owner = PortOwner::Host("HTTP ingress".into());
+        let _loopback = table
+            .reserve(Protocol::Tcp, addr("127.0.0.1:31000"), owner.clone())
+            .unwrap();
+        let _every = table
+            .reserve(Protocol::Tcp, addr("0.0.0.0:31000"), owner.clone())
+            .unwrap();
+        assert!(
+            table
+                .reserve(Protocol::Tcp, addr("0.0.0.0:31000"), owner)
+                .is_err()
+        );
+    }
+
+    /// Overlap is per port, per protocol and per address family.
+    #[test]
+    fn a_wildcard_leaves_other_ports_protocols_and_families_alone() {
+        let table = PortTable::new();
+        let owner = PortOwner::Plugin("gateway".into());
+        let _held = table
+            .reserve(Protocol::Tcp, addr("0.0.0.0:31000"), owner.clone())
+            .unwrap();
+        let _port = table
+            .reserve(Protocol::Tcp, addr("127.0.0.1:31001"), owner.clone())
+            .unwrap();
+        let _proto = table
+            .reserve(Protocol::Udp, addr("127.0.0.1:31000"), owner.clone())
+            .unwrap();
+        let _family = table
+            .reserve(Protocol::Tcp, addr("[::1]:31000"), owner)
+            .unwrap();
     }
 
     #[test]

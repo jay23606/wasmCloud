@@ -328,8 +328,9 @@ pub struct ComponentHostPlugin {
     /// Host-wide publishing settings. The default has publishing off.
     publish_config: Arc<crate::host::ports::PublishConfig>,
     /// Live published listeners. Filled by `start()` and dropped by `stop()`,
-    /// which closes them and releases their port-table reservations.
-    published: Mutex<Vec<crate::host::ports::PublishedPort>>,
+    /// or by the supervisor once the restart budget runs out, which closes
+    /// them and releases their port-table reservations.
+    published: Arc<Mutex<Vec<crate::host::ports::PublishedPort>>>,
 }
 
 #[bon::bon]
@@ -561,7 +562,7 @@ impl ComponentHostPlugin {
             ports,
             port_table,
             publish_config: publish_config.unwrap_or_default(),
-            published: Mutex::new(Vec::new()),
+            published: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -980,6 +981,7 @@ impl HostPlugin for ComponentHostPlugin {
             self.secret_source.clone(),
             Arc::clone(&self.state),
             self.max_restarts,
+            Arc::clone(&self.published),
             replay,
             rx,
         ));
@@ -2146,6 +2148,7 @@ async fn run_supervisor(
     secret_source: Option<Arc<str>>,
     state: Arc<ComponentHostPluginState>,
     max_restarts: u32,
+    published: Arc<Mutex<Vec<crate::host::ports::PublishedPort>>>,
     mut replay: Vec<LifecycleReplay>,
     mut rx: tokio::sync::mpsc::Receiver<CapabilityJob>,
 ) {
@@ -2266,9 +2269,14 @@ async fn run_supervisor(
                 );
                 state.tx.store(None);
                 state.registry.store(None);
-                // No further incarnation will register a listener. Any still-open
-                // published listener now fails its readiness window rather than
-                // polling a network nothing will ever bind in.
+                // No further incarnation will register a listener, so close the
+                // real ports now. Left open they would accept and then reset each
+                // client after the readiness window, which a TCP health check
+                // reads as healthy.
+                published
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
                 runtime.store.network.clear();
                 return;
             }

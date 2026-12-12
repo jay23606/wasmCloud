@@ -161,7 +161,8 @@ async fn publish_tcp(
     if !config.enabled {
         bail!(
             "{owner} declares published port '{name}', but this host does not allow publishing. \
-             Start it with --publish-ports to honor the declaration"
+             Enable it to honor the declaration (wash --publish-ports, chart \
+             networking.publishPorts)"
         );
     }
     config.check_in_range(host_port)?;
