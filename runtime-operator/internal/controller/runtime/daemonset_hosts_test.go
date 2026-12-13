@@ -18,12 +18,11 @@ import (
 
 // isolatedDaemonSetReconciler is newDaemonSetReconciler with sharing disabled
 // and the Host Environment index the isolated host list needs.
-func isolatedDaemonSetReconciler(t *testing.T, funcs interceptor.Funcs, objs ...client.Object) *WorkloadDaemonSetReconciler {
+func isolatedDaemonSetReconciler(t *testing.T, objs ...client.Object) *WorkloadDaemonSetReconciler {
 	t.Helper()
 	s := newScaleTestScheme(t)
 	c := daemonSetClientBuilder(t, s, objs...).
 		WithIndex(&runtimev1alpha1.Host{}, hostEnvironmentIndex, workloadHostIndexes(t)[hostEnvironmentIndex]).
-		WithInterceptorFuncs(funcs).
 		Build()
 	return &WorkloadDaemonSetReconciler{Client: finalizingTestClient{c}, APIReader: c, Scheme: s, OperatorNamespace: testNamespace}
 }
@@ -37,7 +36,7 @@ func hostInEnvironment(hostID, environment string) *runtimev1alpha1.Host {
 // With sharing disabled, a DaemonSet runs only on its own tenant's hosts.
 func TestDaemonSetSchedule_IsolatedKeepsToOwnEnvironment(t *testing.T) {
 	ds := testDaemonSet(1)
-	r := isolatedDaemonSetReconciler(t, interceptor.Funcs{}, ds,
+	r := isolatedDaemonSetReconciler(t, ds,
 		hostInEnvironment(dsHostA, testDaemonSetNamespace), hostInEnvironment(dsHostB, otherTenant))
 	schedule(t, r, ds)
 	assertPerHost(t, workloadsByHost(t, r), map[string]int{dsHostA: 1})
@@ -48,7 +47,7 @@ func TestDaemonSetSchedule_IsolatedKeepsToOwnEnvironment(t *testing.T) {
 func TestDaemonSetSchedule_RefusesCrossEnvironmentTarget(t *testing.T) {
 	ds := testDaemonSet(1)
 	ds.Spec.Template.Spec.Environment = otherTenant
-	r := isolatedDaemonSetReconciler(t, interceptor.Funcs{}, ds, hostInEnvironment(dsHostA, otherTenant))
+	r := isolatedDaemonSetReconciler(t, ds, hostInEnvironment(dsHostA, otherTenant))
 	if err := r.reconcileSchedule(context.Background(), ds); !errors.Is(err, errCrossEnvironmentDenied) {
 		t.Fatalf("reconcileSchedule returned %v, want a cross-environment denial", err)
 	}
@@ -210,7 +209,7 @@ func TestDaemonSetSchedule_SignedIdentitySkipsHostsWithoutVerifier(t *testing.T)
 	verified.Status.WorkloadIdentity = true
 	verified.Labels[hostAcceptsOwnerLabel] = strconv.FormatBool(true)
 	verified.Labels[hostVerifiesIdentityLeasesLabel] = strconv.FormatBool(true)
-	r := isolatedDaemonSetReconciler(t, interceptor.Funcs{}, ds, old, verified)
+	r := isolatedDaemonSetReconciler(t, ds, old, verified)
 	r.RequireSignedIdentity = true
 	schedule(t, r, ds)
 	assertPerHost(t, workloadsByHost(t, r), map[string]int{dsHostB: 1})
@@ -221,12 +220,12 @@ func TestDaemonSetSchedule_SignedIdentitySkipsHostsWithoutVerifier(t *testing.T)
 func TestDaemonSetSchedule_SkipsHostWhosePluginHoldsThePort(t *testing.T) {
 	ds := testDaemonSet(1)
 	ds.Spec.Template.Spec.Service = &runtimev1alpha1.WorkloadService{
-		Image: "example.com/service:1",
-		Ports: []runtimev1alpha1.ServicePort{{Name: "web", Port: 8080, Publish: 31000}},
+		Image: testServiceImage,
+		Ports: []runtimev1alpha1.ServicePort{{Name: testServicePortName, Port: 8080, Publish: 31000}},
 	}
 	held := hostInEnvironment(dsHostB, testDaemonSetNamespace)
 	held.ReservedPorts = []uint32{31000}
-	r := isolatedDaemonSetReconciler(t, interceptor.Funcs{}, ds,
+	r := isolatedDaemonSetReconciler(t, ds,
 		hostInEnvironment(dsHostA, testDaemonSetNamespace), held)
 	schedule(t, r, ds)
 	assertPerHost(t, workloadsByHost(t, r), map[string]int{dsHostA: 1})
